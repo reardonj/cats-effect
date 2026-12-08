@@ -710,21 +710,19 @@ private final class IOFiber[A](
                */
             }
 
-            val preparing = state.preparing
             val waiting = state.waiting
 
             /*
              * CAS loop to update the Cont state machine:
              * null - initial
-             * preparing - (Get) preparing to wait
              * waiting - (Get) waiting
              * anything else - (Cb) result
              *
-             * If state is "initial", "preparing", or "waiting", update the
-             * state. If it was "waiting", acquire the runloop to continue.
+             * If state is "initial", or "waiting", update the state. If it was
+             * "waiting", acquire the runloop to continue.
              *
-             * If it was "initial" or "preparing", `get` can read the result
-             * without suspending, so `cb` just sets the result and dies off.
+             * If it was "initial", `get` can read the result without suspending,
+             * so `cb` just sets the result and dies off.
              *
              * If `state` is "result", the callback has been already invoked, so no-op
              * (guards from double calls).
@@ -732,7 +730,7 @@ private final class IOFiber[A](
             @tailrec
             def stateLoop(): Unit = {
               val tag = state.get()
-              if ((tag eq null) || (tag eq preparing) || (tag eq waiting)) {
+              if ((tag eq null) || (tag eq waiting)) {
                 if (!state.compareAndSet(tag, result)) {
                   stateLoop()
                 } else {
@@ -782,7 +780,7 @@ private final class IOFiber[A](
           conts = ByteStack.push(conts, OnCancelK)
 
           val waiting =
-            if (state.compareAndSet(null, state.preparing)) {
+            if (state.get() eq null) {
               /*
                * Claim the initial state before updating `wasFinalizing`, so a
                * callback that has already published its result for an earlier
@@ -790,7 +788,7 @@ private final class IOFiber[A](
                * before making this `get` visible as waiting.
                */
               state.wasFinalizing = finalizing
-              state.compareAndSet(state.preparing, state.waiting)
+              state.compareAndSet(null, state.waiting)
             } else {
               false
             }
