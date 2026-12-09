@@ -782,9 +782,10 @@ private final class IOFiber[A](
           val waiting =
             if (state.get() eq null) {
               /*
-               * Confirm the state is initial before updating `wasFinalizing`,
+               * Confirm the state is not 'result' before updating `wasFinalizing`,
                * so a callback that has already published its result but is still
-               * trying to acquire the runloop cannot observe a newer value.
+               * trying to acquire the runloop cannot observe an updated
+               * `wasFinalizing` value.
                */
               state.wasFinalizing = finalizing
               state.compareAndSet(null, state.waiting)
