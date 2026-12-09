@@ -779,14 +779,21 @@ private final class IOFiber[A](
           finalizers.push(fin)
           conts = ByteStack.push(conts, OnCancelK)
 
+          /*
+           * Confirm the state is initial before updating `wasFinalizing`. If it
+           * is not, it must be 'result'.
+           *
+           * If it is, update `wasFinalizing` value. Then try to CAS from initial
+           * to waiting. If that fails, the result must have been set in the meantime.
+           *
+           * We cannot unconconditionally update `wasFinalizing`. If the state is
+           * 'result', the callback state machine may have transitioned from waiting
+           * to 'result' during an earlier get but has not yet checked `wasFinalizing`.
+           * It needs to see the same `wasFinalizing` value that was set by the
+           * earlier get.
+           */
           val waiting =
             if (state.get() eq null) {
-              /*
-               * Confirm the state is not 'result' before updating `wasFinalizing`,
-               * so a callback that has already published its result but is still
-               * trying to acquire the runloop cannot observe an updated
-               * `wasFinalizing` value.
-               */
               state.wasFinalizing = finalizing
               state.compareAndSet(null, state.waiting)
             } else {
