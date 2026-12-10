@@ -786,7 +786,7 @@ private final class IOFiber[A](
            * If it is, update `wasFinalizing` value. Then try to CAS from initial
            * to waiting. If that fails, the result must have been set in the meantime.
            *
-           * We cannot unconconditionally update `wasFinalizing`. If the state is
+           * We cannot unconditionally update `wasFinalizing`. If the state is
            * 'result', the callback state machine may have transitioned from waiting
            * to 'result' during an earlier get but has not yet checked `wasFinalizing`.
            * It needs to see the same `wasFinalizing` value that was set by the
