@@ -636,7 +636,7 @@ private final class IOFiber[A](
            * to decide who should run the finalisers.
            *
            */
-          val state = new ContState(finalizing)
+          val state = new ContState
 
           val cb: Either[Throwable, Any] => Unit = { e =>
             // if someone called `cb` with `null`,
@@ -662,7 +662,7 @@ private final class IOFiber[A](
               /* try to take ownership of the runloop */
               if (resume()) {
                 // `handle` is published through `suspended`
-                if (finalizing == state.wasFinalizing) {
+                if (state.get().getting) {
                   if (isStackTracing) {
                     state.handle.deregister()
                   }
@@ -688,53 +688,39 @@ private final class IOFiber[A](
                   scheduleFiber(ec, this)
                 } else {
                   /*
-                   * we were canceled while suspended, then our finalizer suspended,
-                   * then we hit this line, so we shouldn't own the runloop at all
+                   * The waiting `get` was canceled, so this may be a different
+                   * suspension and we shouldn't own the runloop.
                    */
                   suspend()
                 }
-              } else if (finalizing == state.wasFinalizing && !shouldFinalize() && outcome == null) {
+              } else if (state.get().getting && !shouldFinalize() && outcome == null) {
                 /*
-                 * If we aren't canceled or completed, and we're
-                 * still in the same finalization state, loop on
-                 * `suspended` to wait until `get` has released
-                 * ownership of the runloop.
+                 * If the `get` is still pending and we aren't canceled or completed, loop on
+                 * `suspended` to wait until `get` has released ownership of the runloop.
                  */
                 loop()
               }
 
               /*
-               * If we are canceled or completed or in the process of finalizing
-               * when we previously weren't, just die off and let `cancel` or `get`
+               * If we are canceled or completed or no longer in
+               * a `get`, just die off and let `cancel` or `get`
                * win the race to `resume` and run the finalisers.
                */
             }
 
-            val waiting = state.waiting
-
             /*
-             * CAS loop to update the Cont state machine:
-             * null - initial
-             * waiting - (Get) waiting
-             * anything else - (Cb) result
-             *
-             * If state is "initial", or "waiting", update the state. If it was
-             * "waiting", acquire the runloop to continue.
-             *
-             * If it was "initial", `get` can read the result without suspending,
-             * so `cb` just sets the result and dies off.
-             *
-             * If `state` is "result", the callback has been already invoked, so no-op
-             * (guards from double calls).
+             * Publish the first callback result, preserving whether `get` is waiting.
+             * If it is, acquire the runloop to continue; otherwise a later `get` can
+             * read the result without suspending.
              */
             @tailrec
             def stateLoop(): Unit = {
-              val tag = state.get()
-              if ((tag eq null) || (tag eq waiting)) {
-                if (!state.compareAndSet(tag, result)) {
+              val current = state.get()
+              if (current.result eq null) {
+                if (!state.compareAndSet(current, current.copy(result = result))) {
                   stateLoop()
                 } else {
-                  if (tag eq waiting) {
+                  if (current.getting) {
                     /*
                      * `get` has published "waiting", but may not have suspended yet;
                      * acquire the runloop to continue
@@ -767,40 +753,13 @@ private final class IOFiber[A](
 
           val state = cur.state
 
-          /*
-           * If get gets canceled but the result hasn't been computed yet,
-           * restore the state to "initial" (null) to ensure a subsequent `Get` in
-           * a finalizer still works with the same logic.
-           */
           val fin = IO {
-            state.compareAndSet(state.waiting, null)
-            ()
+            state.cancelGet()
           }
           finalizers.push(fin)
           conts = ByteStack.push(conts, OnCancelK)
 
-          /*
-           * Confirm the state is initial before updating `wasFinalizing`. If it
-           * is not, it must be 'result'.
-           *
-           * If it is, update `wasFinalizing` value. Then try to CAS from initial
-           * to waiting. If that fails, the result must have been set in the meantime.
-           *
-           * We cannot unconditionally update `wasFinalizing`. If the state is
-           * 'result', the callback state machine may have transitioned from waiting
-           * to 'result' during an earlier get but has not yet checked `wasFinalizing`.
-           * It needs to see the same `wasFinalizing` value that was set by the
-           * earlier get.
-           */
-          val waiting =
-            if (state.get() eq null) {
-              state.wasFinalizing = finalizing
-              state.compareAndSet(null, state.waiting)
-            } else {
-              false
-            }
-
-          if (waiting) {
+          if (state.compareAndSet(ContState.initial, ContState.waiting)) {
             if (isStackTracing) {
               state.handle = monitor()
               finalizers.push(IO {
@@ -844,9 +803,8 @@ private final class IOFiber[A](
             }
           } else {
             /*
-             * State was no longer "initial" (null), as the CAS above failed; so the
-             * callback has already been invoked and the state is "result".
-             * We leave the "result" state unmodified so that `get` is idempotent.
+             * The callback has already published its result, causing the CAS to fail.
+             * Leave it unmodified so `get` is idempotent.
              *
              * Note that it's impossible for `state` to be "waiting" here:
              * - `cont` doesn't allow concurrent calls to `get`, so there can't be
@@ -859,12 +817,12 @@ private final class IOFiber[A](
              *
              * - If a previous `get` has been canceled and we are being called within an
              *  `onCancel` of that `get`, the finalizer installed on the `Get` node by `Cont`
-             *   has restored the state to "initial" before the execution of this method,
+             *   has reverted the wait before the execution of this method,
              *   which would have been caught by the previous branch unless the `cb` has
              *   completed and the state is "result"
              */
 
-            val result = state.get()
+            val result = state.get().result
 
             if (!shouldFinalize()) {
               /* we weren't canceled, so resume the runloop */

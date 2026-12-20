@@ -20,37 +20,42 @@ import cats.effect.unsafe.WeakBag
 
 import java.util.concurrent.atomic.AtomicReference
 
-import Platform.static
+import scala.annotation.tailrec
 
 /**
  * Possible states (held in the `AtomicReference`):
- *   - "initial": `get() == null`
- *   - "waiting": `get() == waiting` (sentinel)
- *   - "result": `get()` is the result from the callback
+ *   - `result == null, getting == false`: initial
+ *   - `result == null, getting == true`: a get is waiting for the callback
+ *   - `result != null`: callback result; `getting` is true if a `get` was waiting when it was
+ *     published and has not since been canceled
+ * 
+ * Note: A `null` result is forbidden, so "initial" is always different from "result".
  *
- * Note: A `null` result is forbidden, so "initial" is always different from "result". Also,
- * `waitingSentinel` is private, so that can also be differentiated from a result (by object
- * identity).
- *
- * `wasFinalizing` and `handle` are published in terms of the `suspended` atomic variable in
- * `IOFiber`
+ * `handle` is published in terms of the `suspended` atomic
+ * variable in `IOFiber`
  */
-private final class ContState(var wasFinalizing: Boolean)
-    extends AtomicReference[Either[Throwable, Any]] {
-
-  val waiting: Either[Throwable, Any] =
-    ContState.waitingSentinel // this is just a reference to the sentinel
+private final class ContState
+    extends AtomicReference[ContState.CurrentState](ContState.initial) {
 
   var handle: WeakBag.Handle = _
+
+  @tailrec
+  def cancelGet(): Unit = {
+    val current = get()
+    if (current.getting) {
+      val next =
+        if (current.result eq null) ContState.initial
+        else current.copy(getting = false)
+
+      if (!compareAndSet(current, next))
+        cancelGet()
+    }
+  }
 }
 
 private object ContState {
+  val initial: CurrentState = new CurrentState(null, getting = false)
+  val waiting: CurrentState = new CurrentState(null, getting = true)
 
-  /**
-   * This is a sentinel, signifying a "waiting" state of `ContState`; only its identity is
-   * important. It must be private (so that no user code can access it), and it mustn't be used
-   * for any other purpose.
-   */
-  @static private val waitingSentinel: Either[Throwable, Any] =
-    new Right(null)
+  final case class CurrentState(result: Either[Throwable, Any], getting: Boolean)
 }
